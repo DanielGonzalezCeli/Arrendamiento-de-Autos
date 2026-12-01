@@ -60,6 +60,11 @@ export interface CreateUnitReservationInput {
   locator: string;
   paymentReference: string;
   partnerData: Record<string, unknown>;
+  /**
+   * Regla de Booking (v3): si el auto ya tiene una orden activa, solo se acepta una nueva que TERMINE antes del día
+   * de retiro de esa orden. Es el fin del día de devolución pedido (00:00 del día siguiente en la zona de la agencia).
+   */
+  dropoffDayEnd?: Date;
 }
 
 export interface CancellationOutcome {
@@ -200,6 +205,7 @@ export class ReservationService {
 
       await this.availability.lockVehicleModel(m, model.id);
       await this.assertUnitFree(m, unit.id, input.pickupAt, input.dropoffAt);
+      if (input.dropoffDayEnd) await this.assertNoActiveOrderUntil(m, unit.id, input.dropoffDayEnd);
       const units = await this.availability.countAvailableUnits(m, {
         vehicleModelId: model.id, depotId: pickupDepot.id, pickupAt: input.pickupAt, dropoffAt: input.dropoffAt,
       });
@@ -393,6 +399,20 @@ export class ReservationService {
     if (cooldownUntil && pickupAt < cooldownUntil) throw new CleaningCooldownError(cooldownUntil);
     if (row.taken || row.blocked) {
       throw DomainError.conflict(ProblemCode.CarNoLongerAvailable, 'Vehículo no disponible', 'El vehículo ya está reservado o en el taller en esas fechas');
+    }
+  }
+
+  /** Regla de Booking (ver CreateUnitReservationInput.dropoffDayEnd): 409 si una orden activa retira en o antes de ese día. */
+  private async assertNoActiveOrderUntil(m: EntityManager, unitId: string, dropoffDayEnd: Date): Promise<void> {
+    const [row] = await m.query(
+      `SELECT r.locator, r.pickup_at FROM reservations r
+        WHERE r.fleet_unit_id = $1 AND r.status IN ('PENDING', 'CONFIRMED') AND r.rental_status <> 'RETURNED' AND r.pickup_at < $2
+        ORDER BY r.pickup_at LIMIT 1`,
+      [unitId, dropoffDayEnd],
+    );
+    if (row) {
+      throw DomainError.conflict(ProblemCode.CarNoLongerAvailable, 'Vehículo no disponible',
+        `El vehículo tiene la orden activa ${row.locator}: solo se puede reservar para periodos que terminen antes de su retiro`);
     }
   }
 

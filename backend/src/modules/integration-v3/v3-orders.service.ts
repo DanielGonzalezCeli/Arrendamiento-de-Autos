@@ -15,6 +15,8 @@ import { FleetEventsService } from '../fleet-events/fleet-events.service';
 import { CreateOrderRequest, parseCancel, parseCreateOrder, splitFullName } from './v3-request';
 import { toCancelResponse, toOrderResponse } from './v3-mapper';
 
+const DAY_MS = 24 * 3_600_000;
+
 /** Dueño (owner_sub) de las reservas de Booking; vive en el dominio porque también lo usa la entrega (check-in). */
 export { BOOKING_PARTNER_SUB };
 
@@ -81,6 +83,8 @@ export class V3OrdersService {
             ownerSub: BOOKING_PARTNER_SUB,
             locator,
             paymentReference: `BOOKING-${locator}`,
+            // Regla de Booking: con una orden activa, solo periodos que terminen antes de su día de retiro
+            dropoffDayEnd: new Date(zonedToUtc(request.dropoffDate, '00:00', unit.depot.timezone)!.getTime() + DAY_MS),
             partnerData: {
               coverage_type: request.coverage,
               driver_full_name: request.driver.fullName,

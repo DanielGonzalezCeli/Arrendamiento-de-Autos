@@ -212,13 +212,24 @@ describe('Contrato v3 con Booking Prototipo (/api/v3) + eventos de flota (Rabbit
     // Trazabilidad: el evento viaja con el X-Correlation-Id de la reserva que lo causó
     expect(reservedEvent.event.correlationid).toBe('cid-test-reserva');
 
-    // POST /autos/search (guía de socios): con fechas que se cruzan el auto no aparece; en otras fechas sí, con stock 1
+    // POST /autos/search (guía de socios). Regla de Booking: con una orden activa el auto solo se ofrece para periodos
+    // que terminan ANTES del día de su retiro (fecha_fin < orden.retiro.fecha); en el día del retiro o después, no.
     const search = (extra: Record<string, unknown>) => http().post('/api/v3/autos/search').send({ ciudad: car.ubicacion.ciudad, ...extra });
+    const ids = (res: { body: { data: { vehicle_id: string }[] } }) => res.body.data.map((a) => a.vehicle_id);
     const overlapping = await search({ fecha_inicio: day(startDay + 1), fecha_fin: day(startDay + 2) }).expect(200);
-    expect(overlapping.body.data.map((a: { vehicle_id: string }) => a.vehicle_id)).not.toContain(car.vehicle_id);
-    const later = await search({ fecha_inicio: day(startDay + 10), fecha_fin: day(startDay + 12), categoria: car.categoria }).expect(200);
-    expect(later.body.data.find((a: { vehicle_id: string }) => a.vehicle_id === car.vehicle_id)).toMatchObject({ stock: 1, categoria: car.categoria });
-    expect(later.body.data.every((a: { ubicacion: { ciudad: string } }) => a.ubicacion.ciudad === car.ubicacion.ciudad)).toBe(true);
+    expect(ids(overlapping)).not.toContain(car.vehicle_id);
+    const later = await search({ fecha_inicio: day(startDay + 10), fecha_fin: day(startDay + 12) }).expect(200);
+    expect(ids(later)).not.toContain(car.vehicle_id); // después de la orden: excluido (antes salía DISPONIBLE)
+    const endsOnPickupDay = await search({ fecha_inicio: day(startDay - 3), fecha_fin: day(startDay) }).expect(200);
+    expect(ids(endsOnPickupDay)).not.toContain(car.vehicle_id); // fecha_fin == día del retiro: excluido
+    const earlier = await search({ fecha_inicio: day(startDay - 5), fecha_fin: day(startDay - 2), categoria: car.categoria }).expect(200);
+    expect(earlier.body.data.find((a: { vehicle_id: string }) => a.vehicle_id === car.vehicle_id))
+      .toMatchObject({ stock: 1, categoria: car.categoria, estado: 'DISPONIBLE' });
+    expect(earlier.body.data.every((a: { ubicacion: { ciudad: string } }) => a.ubicacion.ciudad === car.ubicacion.ciudad)).toBe(true);
+    // Y POST /orders lo valida igual: una orden posterior → 409 VEHICLE_UNAVAILABLE
+    await http().post('/api/v3/reservas').set('X-API-Key', TEST_API_KEY).set('Idempotency-Key', key())
+      .send({ ...body, pickup_date: day(startDay + 10), dropoff_date: day(startDay + 12) }).expect(409)
+      .expect((res) => expect(res.body.code).toBe('VEHICLE_UNAVAILABLE'));
     expect((await search({ ciudad: 'Ciudad Inexistente' }).expect(200)).body.total).toBe(0);
     await search({ fecha_inicio: day(startDay + 3), fecha_fin: day(startDay) }).expect(422)
       .expect((res) => expect(res.body.code).toBe('INVALID_DATES'));
@@ -263,6 +274,7 @@ describe('Contrato v3 con Booking Prototipo (/api/v3) + eventos de flota (Rabbit
       .send({ fecha_inicio: day(from), fecha_fin: day(to) }).expect(200)).body.data.map((a: { vehicle_id: string }) => a.vehicle_id);
     expect(await idsFor(startDay - 10, startDay - 7)).toContain(car.vehicle_id);
     expect(await idsFor(startDay + 1, startDay + 2)).not.toContain(car.vehicle_id);
+    expect(await idsFor(startDay + 20, startDay + 22)).not.toContain(car.vehicle_id);
 
     // Compensación de la Saga → 200, reembolso del 100 %, auto liberado; un reintento devuelve lo mismo
     const cancelled = await http().post(`/api/v3/orders/${pnr}/cancel`).set('X-API-Key', TEST_API_KEY)
@@ -321,9 +333,10 @@ describe('Contrato v3 con Booking Prototipo (/api/v3) + eventos de flota (Rabbit
     expect(clientCalls[0]).toMatchObject({ method: 'GET', url: `/internal/clientes/${known.client_id}` });
     expect(clientCalls[0].headers).toMatchObject({ 'x-api-key': TEST_API_KEY, 'x-correlation-id': 'cid-v3-clientes-1' });
 
-    // Sin client_id se busca o registra por la licencia: mismo cliente, sin duplicarlo
+    // Sin client_id se busca o registra por la licencia: mismo cliente, sin duplicarlo. (Regla de Booking: con una orden
+    // activa, el mismo auto solo admite órdenes que terminen antes de ese retiro; por eso las fechas van hacia atrás.)
     const second = await auth(http().post('/api/v3/autos/orders')).set('Idempotency-Key', key())
-      .send({ ...order, client_id: undefined, pickup_date: day(startDay + 40), dropoff_date: day(startDay + 41) }).expect(201);
+      .send({ ...order, client_id: undefined, pickup_date: day(startDay + 20), dropoff_date: day(startDay + 21) }).expect(201);
     pnrs.push(second.body.pnr);
     expect(second.body.client_id).toBe(known.client_id);
     expect([...clientStore.values()].filter((c) => c.identificacion === id)).toHaveLength(1);
@@ -332,7 +345,7 @@ describe('Contrato v3 con Booking Prototipo (/api/v3) + eventos de flota (Rabbit
     clientsFail.status = 500;
     try {
       const third = await auth(http().post('/api/v3/autos/orders')).set('Idempotency-Key', key())
-        .send({ ...order, client_id: undefined, pickup_date: day(startDay + 45), dropoff_date: day(startDay + 46) }).expect(201);
+        .send({ ...order, client_id: undefined, pickup_date: day(startDay + 10), dropoff_date: day(startDay + 11) }).expect(201);
       pnrs.push(third.body.pnr);
       expect(third.body.client_id).toBeNull();
     } finally {
@@ -394,6 +407,12 @@ describe('Contrato v3 con Booking Prototipo (/api/v3) + eventos de flota (Rabbit
     const later = await http().post('/api/v3/autos/search').send({ fecha_inicio: day(startDay + 60), fecha_fin: day(startDay + 62) }).expect(200);
     expect(later.body.data.find((a: { vehicle_id: string }) => a.vehicle_id === deliveredId))
       .toMatchObject({ estado: 'DISPONIBLE', status: 'DISPONIBLE', estado_actual: 'EN_LIMPIEZA', stock: 1 });
+    // Pero un periodo que empieza hoy, dentro de las 2 h de limpieza, no lo ofrece como DISPONIBLE
+    const ficha = await http().get(`/api/v3/autos/${deliveredId}`).expect(200);
+    expect(ficha.body).toMatchObject({ estado: 'EN_LIMPIEZA', cleaning_cooldown: { activo: true } });
+    const hoyEcuador = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Guayaquil' }); // YYYY-MM-DD local
+    const today = await http().post('/api/v3/autos/search').send({ fecha_inicio: hoyEcuador, fecha_fin: hoyEcuador }).expect(200);
+    expect(today.body.data.map((a: { vehicle_id: string }) => a.vehicle_id)).not.toContain(deliveredId);
   });
 
   it('panel: /api/admin/booking muestra configuración, flota, stock enviado y reservas de Booking (sin la clave)', async () => {

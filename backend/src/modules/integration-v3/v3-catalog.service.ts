@@ -126,18 +126,28 @@ export class V3CatalogService {
     };
   }
 
-  /** Autos que no están en taller ni tienen bloqueo o reserva activa (RN26 incluida) que se cruce con el periodo. */
+  /**
+   * Autos libres para Booking en el periodo pedido. Se excluye el auto que:
+   * - está en taller, tiene un bloqueo o una reserva activa (RN26 incluida) que se cruce con el periodo;
+   * - tiene una orden activa (no CANCELLED ni RETURNED) cuyo retiro cae en o antes del último día buscado.
+   *   Regla de Booking: con una orden activa el auto solo se ofrece para periodos que TERMINAN antes de esa orden
+   *   (fecha_fin < orden.retiro.fecha), no después. Solo aplica a la v3; la web conserva el cruce exacto;
+   * - sigue en su limpieza de 2 h (EN_LIMPIEZA) al comenzar el periodo pedido.
+   */
   private async freeBetween(units: FleetUnitView[], from: string, to: string): Promise<FleetUnitView[]> {
     if (!units.length) return units;
+    const starts = new Map<string, Date>();
     const periods = units.map((unit) => {
       const start = zonedToUtc(from, '00:00', unit.depot.timezone)!;
       const end = new Date(zonedToUtc(to, '00:00', unit.depot.timezone)!.getTime() + DAY_MS);
+      starts.set(unit.unitId, start);
       return [unit.unitId, start.toISOString(), end.toISOString()];
     });
     const busy: { id: string }[] = await this.dataSource.query(
       `WITH req AS (
          SELECT p.id::uuid AS id,
-                tstzrange(p.start::timestamptz - make_interval(mins => $4), p.finish::timestamptz + make_interval(mins => $4), '[)') AS period
+                tstzrange(p.start::timestamptz - make_interval(mins => $4), p.finish::timestamptz + make_interval(mins => $4), '[)') AS period,
+                p.finish::timestamptz AS search_end
            FROM unnest($1::text[], $2::text[], $3::text[]) AS p(id, start, finish)
        )
        SELECT req.id FROM req JOIN fleet_units fu ON fu.id = req.id
@@ -145,11 +155,16 @@ export class V3CatalogService {
            OR EXISTS (SELECT 1 FROM vehicle_blocks b WHERE b.fleet_unit_id = req.id AND b.period && req.period)
            OR EXISTS (SELECT 1 FROM reservations r
                        WHERE r.fleet_unit_id = req.id AND r.status IN ('PENDING', 'CONFIRMED') AND r.rental_status <> 'RETURNED'
-                         AND ${occupiedPeriodSql('r')} && req.period)`,
+                         AND ${occupiedPeriodSql('r')} && req.period)
+           OR EXISTS (SELECT 1 FROM reservations r
+                       WHERE r.fleet_unit_id = req.id AND r.status IN ('PENDING', 'CONFIRMED') AND r.rental_status <> 'RETURNED'
+                         AND r.pickup_at < req.search_end)`,
       [periods.map((p) => p[0]), periods.map((p) => p[1]), periods.map((p) => p[2]), BUSINESS_RULES.CLEANING_BUFFER_MINUTES],
     );
     const busyIds = new Set(busy.map((row) => row.id));
-    return units.filter((unit) => !busyIds.has(unit.unitId));
+    // EN_LIMPIEZA: el cooldown de 2 h tras la devolución todavía no termina cuando empieza el periodo pedido
+    const cleaning = (unit: FleetUnitView) => !!unit.cooldownUntil && unit.cooldownUntil > starts.get(unit.unitId)!;
+    return units.filter((unit) => !busyIds.has(unit.unitId) && !cleaning(unit));
   }
 
   /** GET /autos/{id}: ficha del auto en cualquier estado (incluye el cronómetro de limpieza). */
