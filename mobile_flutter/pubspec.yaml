@@ -1,0 +1,33 @@
+name: rutalibre_movil
+description: "RutaLibre móvil: cliente de la API de RutaLibre Autos (Integración RDA3)"
+publish_to: "none"
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0 # Material (desde Flutter 3.50 es un paquete aparte)
+  flutter_localizations: # Calendario y textos de Material en español (viene con el SDK)
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  http: ^1.2.0 # Cliente HTTP hacia la API en Azure
+  provider: ^6.1.1 # Estado reactivo
+  intl: ^0.20.2 # Formato de fechas y moneda (la guía dice ^0.19.0, pero material_ui de Flutter 3.50 exige 0.20)
+  qr_flutter: ^4.1.0 # Código QR del voucher
+  uuid: ^4.3.3 # X-Correlation-Id e Idempotency-Key
+  shared_preferences: ^2.2.2 # Persistencia ligera (sesión del cliente)
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  # Las mismas fotos estáticas que sirve la web (frontend/public/cars). La API devuelve su ruta
+  # ("/cars/kia-picanto.jpg"), que no existe en el gateway: la app la resuelve con estos archivos.
+  assets:
+    - assets/cars/
