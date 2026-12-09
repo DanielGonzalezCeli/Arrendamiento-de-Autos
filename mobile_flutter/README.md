@@ -8,6 +8,8 @@ desplegada en Azure: no modifica el backend, los contratos ni la integración co
 - Sin consola de administración: el panel sigue en la web.
 - Sin secretos en el APK: el cliente inicia sesión y la app envía **su** JWT.
 
+**Diagramas de la migración y la arquitectura de la app:** [docs/ARQUITECTURA_APP_MOVIL.md](../docs/ARQUITECTURA_APP_MOVIL.md)
+
 ## Rutas reales que consume (guía §2.1)
 
 Todas pasan por el **API Gateway** (`https://rutalibre-autos-api.azurewebsites.net`). Se usa la API `/api`
